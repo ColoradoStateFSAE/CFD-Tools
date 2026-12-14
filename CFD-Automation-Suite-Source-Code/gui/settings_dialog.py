@@ -5,15 +5,17 @@ Preferences that apply to the whole application rather than to one
 simulation. Per-simulation values live in the simulation editor.
 """
 import os
+import secrets
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QFormLayout, QGroupBox, QLabel, QSpinBox,
     QCheckBox, QComboBox, QDialogButtonBox, QLineEdit, QHBoxLayout,
-    QPushButton, QFileDialog, QWidget, QSpinBox,
+    QPushButton, QFileDialog, QWidget, QGridLayout, QScrollArea,
 )
 from PyQt6.QtCore import Qt, QSettings
 
 import simtypes
+from utils import notify
 
 
 class SettingsDialog(QDialog):
@@ -26,7 +28,18 @@ class SettingsDialog(QDialog):
 
         self.store = QSettings("Ram Racing FSAE", "CFD Automation")
 
-        layout = QVBoxLayout(self)
+        # Scrolls, so the dialog fits on a laptop screen
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        content = QWidget()
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+        self.resize(560, 760)
+
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(12)
 
@@ -129,6 +142,65 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(monitor)
 
+        # ── Notifications ────────────────────────────────────────────────
+        alerts = QGroupBox("Phone Notifications (ntfy)")
+        alerts_form = QFormLayout(alerts)
+        alerts_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+
+        self.cb_notify = QCheckBox("Send push notifications")
+        alerts_form.addRow("", self.cb_notify)
+
+        self.e_ntfy_server = QLineEdit()
+        self.e_ntfy_server.setPlaceholderText(notify.DEFAULT_SERVER)
+        alerts_form.addRow("Server:", self.e_ntfy_server)
+
+        topic_row = QWidget()
+        topic_layout = QHBoxLayout(topic_row)
+        topic_layout.setContentsMargins(0, 0, 0, 0)
+        topic_layout.setSpacing(6)
+        self.e_ntfy_topic = QLineEdit()
+        self.e_ntfy_topic.setPlaceholderText("e.g. ramracing-cfd-7f3k9q2m")
+        topic_layout.addWidget(self.e_ntfy_topic, 1)
+        generate = QPushButton("Generate")
+        generate.setFixedWidth(84)
+        generate.clicked.connect(lambda: self.e_ntfy_topic.setText(
+            f"ramracing-cfd-{secrets.token_hex(5)}"))
+        topic_layout.addWidget(generate)
+        alerts_form.addRow("Topic:", topic_row)
+
+        grid_widget = QWidget()
+        grid = QGridLayout(grid_widget)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(18)
+        self.cb_events = {}
+        for i, (key, (label, _, _)) in enumerate(notify.EVENTS.items()):
+            box = QCheckBox(label)
+            self.cb_events[key] = box
+            grid.addWidget(box, i // 2, i % 2)
+        alerts_form.addRow("Notify on:", grid_widget)
+
+        test_row = QWidget()
+        test_layout = QHBoxLayout(test_row)
+        test_layout.setContentsMargins(0, 0, 0, 0)
+        test_button = QPushButton("Send test")
+        test_button.setFixedWidth(100)
+        test_button.clicked.connect(self._send_test)
+        test_layout.addWidget(test_button)
+        self.l_test = QLabel("")
+        self.l_test.setObjectName("muted")
+        test_layout.addWidget(self.l_test, 1)
+        alerts_form.addRow("", test_row)
+
+        alerts_note = QLabel(
+            "Install the ntfy app on your phone and subscribe to the same "
+            "topic. Anyone who knows the topic can read the messages, so "
+            "use Generate for a random one.")
+        alerts_note.setObjectName("muted")
+        alerts_note.setWordWrap(True)
+        alerts_form.addRow("", alerts_note)
+
+        layout.addWidget(alerts)
+
         # ── Environment ──────────────────────────────────────────────────
         environment = QGroupBox("Environment")
         env_form = QFormLayout(environment)
@@ -191,6 +263,33 @@ class SettingsDialog(QDialog):
             self.store.value("monitor_enabled", True, type=bool))
         self.sb_monitor_port.setValue(
             int(self.store.value("monitor_port", 8765)))
+        self.cb_notify.setChecked(
+            self.store.value("notify_enabled", False, type=bool))
+        self.e_ntfy_server.setText(
+            self.store.value("notify_server", notify.DEFAULT_SERVER))
+        self.e_ntfy_topic.setText(self.store.value("notify_topic", ""))
+        enabled = _saved_events(self.store)
+        for key, box in self.cb_events.items():
+            box.setChecked(key in enabled)
+
+    def _send_test(self) -> None:
+        """Send one notification with what is typed now, before saving."""
+        self._apply_notify_fields()
+        self.l_test.setText("Sending…")
+        self.l_test.repaint()
+        ok, detail = notify.send(
+            "Test", "Notifications from the CFD Automation Suite work.",
+            tags="white_check_mark", wait=True)
+        self.l_test.setText("Sent. Check your phone." if ok
+                            else f"Failed: {detail}")
+        self.l_test.setStyleSheet("" if ok else "color: #e06c75;")
+
+    def _apply_notify_fields(self) -> None:
+        notify.configure(
+            enabled=self.cb_notify.isChecked(),
+            topic=self.e_ntfy_topic.text(),
+            server=self.e_ntfy_server.text() or notify.DEFAULT_SERVER,
+            events=[k for k, b in self.cb_events.items() if b.isChecked()])
 
     def _save(self) -> None:
         self.store.setValue("processes", self.sb_processes.value())
@@ -201,6 +300,14 @@ class SettingsDialog(QDialog):
         self.store.setValue("log_level", self.combo_log.currentText())
         self.store.setValue("monitor_enabled", self.cb_monitor.isChecked())
         self.store.setValue("monitor_port", self.sb_monitor_port.value())
+        self.store.setValue("notify_enabled", self.cb_notify.isChecked())
+        self.store.setValue("notify_server",
+                            self.e_ntfy_server.text().strip()
+                            or notify.DEFAULT_SERVER)
+        self.store.setValue("notify_topic", self.e_ntfy_topic.text().strip())
+        self.store.setValue("notify_events", ",".join(
+            k for k, b in self.cb_events.items() if b.isChecked()))
+        apply_notifications()
 
         import logging
         logging.getLogger().setLevel(
@@ -217,6 +324,28 @@ class SettingsDialog(QDialog):
         self.combo_log.setCurrentText("INFO")
         self.cb_monitor.setChecked(True)
         self.sb_monitor_port.setValue(8765)
+        self.cb_notify.setChecked(False)
+        self.e_ntfy_server.setText(notify.DEFAULT_SERVER)
+        for box in self.cb_events.values():
+            box.setChecked(True)
+
+
+def _saved_events(store) -> set:
+    """Event keys switched on in Settings. All of them until first saved."""
+    saved = store.value("notify_events", None)
+    if saved is None:
+        return set(notify.EVENTS)
+    return {k for k in str(saved).split(",") if k in notify.EVENTS}
+
+
+def apply_notifications() -> None:
+    """Push the saved notification settings into utils.notify."""
+    store = QSettings("Ram Racing FSAE", "CFD Automation")
+    notify.configure(
+        enabled=store.value("notify_enabled", False, type=bool),
+        topic=store.value("notify_topic", ""),
+        server=store.value("notify_server", notify.DEFAULT_SERVER),
+        events=_saved_events(store))
 
 
 def apply_defaults(settings) -> None:

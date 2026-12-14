@@ -14,6 +14,8 @@ from enum import Enum
 from queue import Queue, Empty
 from typing import Callable, Optional
 
+from utils import notify
+
 log = logging.getLogger("queue")
 
 
@@ -108,6 +110,7 @@ class Job:
     progress:   int = 0
     message:    str = ""
     error:      str = ""
+    iteration:  int = 0         # latest solver iteration seen in the transcript
     results:    dict = field(default_factory=dict)
     started_at:  Optional[float] = None
     finished_at: Optional[float] = None
@@ -263,6 +266,8 @@ class SimQueue:
                                         name="sim-queue")
         self._worker.start()
         log.info("Queue worker started")
+        notify.event("queue_started",
+                     f"{self.pending_count} job(s) queued")
 
     def stop(self) -> None:
         """Ask the worker to finish the current job, then stop."""
@@ -310,6 +315,7 @@ class SimQueue:
         job.state = JobState.RUNNING
         job.started_at = time.time()
         job.progress = 0
+        job.iteration = 0
         self._changed()
 
         log.info(f"Starting [{job.job_id}] {job.name} ({job.type_name})")
@@ -328,6 +334,10 @@ class SimQueue:
             job.message = "Complete"
             log.info(f"Completed [{job.job_id}] {job.name} "
                      f"in {job.elapsed / 60:.1f} min")
+            summary = notify.results_summary(job.results)
+            notify.event("job_finished",
+                         f"{job.name} done in {job.elapsed / 60:.0f} min"
+                         + (f"\n{summary}" if summary else ""))
 
         except SimulationKilled:
             job.state = JobState.CANCELLED
@@ -351,6 +361,9 @@ class SimQueue:
             job.error = str(exc)
             job.message = f"Failed: {exc}"
             log.error(f"Failed [{job.job_id}] {job.name}: {exc}")
+            notify.event("job_failed",
+                         f"{job.name} failed after {job.elapsed / 60:.0f} min"
+                         f"\n{str(exc)[:300]}")
             log.debug(traceback.format_exc())
 
         finally:

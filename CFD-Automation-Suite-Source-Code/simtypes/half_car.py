@@ -20,6 +20,7 @@ import os
 import time
 from dataclasses import dataclass, field
 
+from utils import notify
 from utils.fluent_log import FluentLogCapture
 from utils.naming import RunIdentity
 from utils.refinement import refinement_boxes, WHEEL_BOX_SIZE, WHEEL_BOX_RATIOS
@@ -609,6 +610,7 @@ def mesh(s: Settings, log, progress=None, control=None) -> str:
             {"FaceQualityLimit": 0.7}
         )
         workflow.TaskObject["Improve Surface Mesh"].Execute()
+        notify.event("surface_mesh", f"{s.name}: surface mesh complete")
 
         # ── Geometry description, boundaries, regions ─────────────────────
         step(60, "Describing geometry")
@@ -666,6 +668,7 @@ def mesh(s: Settings, log, progress=None, control=None) -> str:
             "AddMultipleQualityMethods": "No",
         })
         workflow.TaskObject["Improve Volume Mesh"].Execute()
+        notify.event("volume_mesh", f"{s.name}: volume mesh complete")
 
         # ── Write ─────────────────────────────────────────────────────────
         step(98, f"Writing {mesh_file}")
@@ -800,7 +803,10 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
             "omega":    "first-order-upwind",
         }
         solution.initialization.hybrid_initialize()
+        notify.event("solve_started", f"{s.name}: solving started, "
+                     f"{s.ramp1_iters + s.ramp2_iters + s.ramp3_iters} iterations")
         solution.run_calculation.iterate(iter_count=s.ramp1_iters)
+        notify.event("ramp1", f"{s.name}: ramp 1 complete")
         session.settings.file.write_case_data(file_name=f"{prefix}_ramp1")
 
         # ── Ramp 2: second order, PRESTO pressure ─────────────────────────
@@ -813,6 +819,7 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
             "omega":    "first-order-upwind",
         }
         solution.run_calculation.iterate(iter_count=s.ramp2_iters)
+        notify.event("ramp2", f"{s.name}: ramp 2 complete")
         session.settings.file.write_case_data(file_name=f"{prefix}_ramp2")
 
         # ── Ramp 3: full send ─────────────────────────────────────────────
@@ -839,6 +846,7 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
             log.warning("  Could not enable curvature correction for "
                        "ramp 3 -- continuing without it")
         solution.run_calculation.iterate(iter_count=s.ramp3_iters)
+        notify.event("ramp3", f"{s.name}: ramp 3 complete")
         session.settings.file.write_case_data(file_name=f"{prefix}_final")
 
         # ── Exports ───────────────────────────────────────────────────────

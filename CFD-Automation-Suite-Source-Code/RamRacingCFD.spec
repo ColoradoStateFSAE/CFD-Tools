@@ -78,7 +78,7 @@ application_modules = [
     "simtypes.quarter_model",
     "gui", "gui.app", "gui.sim_editor", "gui.reference_tabs",
     "gui.settings_dialog", "gui.theme",
-    "utils", "utils.refinement", "utils.resource_path", "utils.fluent_log", "utils.naming", "utils.log_buffer",
+    "utils", "utils.refinement", "utils.resource_path", "utils.fluent_log", "utils.naming", "utils.log_buffer", "utils.notify",
     "utils.results_exporter",
 ]
 

@@ -6,7 +6,9 @@ Bottom: the log. Everything the simulations write with the logging module
 appears there live.
 """
 import logging
+import math
 import os
+import re
 from datetime import datetime
 
 from PyQt6.QtWidgets import (
@@ -15,15 +17,16 @@ from PyQt6.QtWidgets import (
     QProgressBar, QFormLayout, QMessageBox, QFileDialog, QComboBox,
     QDialog, QDialogButtonBox, QGroupBox,
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer
-from PyQt6.QtGui import QAction, QColor, QFont
+from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QRectF
+from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QPen
 
 import simtypes
 from core.queue_manager import SimQueue, JobState
 from core.web_monitor import MonitorServer
 from utils.log_buffer import LogBuffer
 from gui.sim_editor import SimEditor
-from gui.theme import STATE_COLOURS, TEXT_MUTED, ACCENT, OK, ERROR
+from gui.theme import (STATE_COLOURS, TEXT_MUTED, ACCENT, OK, ERROR,
+                       BORDER, TEXT_BRIGHT)
 from utils.resource_path import resource_path
 
 
@@ -74,6 +77,101 @@ LEVEL_COLOURS = {
     "ERROR":    ERROR,
     "CRITICAL": ERROR,
 }
+
+
+# =============================================================================
+#  Iteration ring
+# =============================================================================
+
+# A Fluent residual line: the iteration number followed by at least three
+# residuals in scientific notation. Arrives in the log as "  | 245  1.2e-03 ..."
+ITERATION_LINE = re.compile(r"\|\s+(\d+)(?:\s+-?\d\.\d+e[+-]\d+){3,}")
+
+
+class IterationRing(QWidget):
+    """
+    Circular progress for the solver: current iteration in the middle, a
+    ring that fills toward the total, and a tick where each ramp ends.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.current = 0
+        self.total = 0
+        self.ramps = []            # iteration counts per ramp
+        self.setFixedSize(170, 170)
+
+    def set_values(self, current: int, ramps: list) -> None:
+        self.ramps = [int(r) for r in ramps]
+        self.total = sum(self.ramps)
+        self.current = max(0, min(int(current), self.total))
+        self.update()
+
+    def _ramp_number(self) -> int:
+        edge = 0
+        for i, count in enumerate(self.ramps, start=1):
+            edge += count
+            if self.current <= edge:
+                return i
+        return len(self.ramps)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        width = 12
+        rect = QRectF(width, width,
+                      self.width() - 2 * width, self.height() - 2 * width)
+
+        # Track
+        pen = QPen(QColor(BORDER), width)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        p.setPen(pen)
+        p.drawArc(rect, 0, 360 * 16)
+
+        # Fill, clockwise from 12 o'clock
+        if self.total:
+            fraction = self.current / self.total
+            colour = OK if self.current >= self.total else ACCENT
+            pen = QPen(QColor(colour), width)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.setPen(pen)
+            p.drawArc(rect, 90 * 16, -int(fraction * 360 * 16))
+
+            # Ramp boundaries: a short radial line across the ring
+            pen = QPen(QColor(TEXT_BRIGHT), 2)
+            p.setPen(pen)
+            cx, cy = rect.center().x(), rect.center().y()
+            r_out = rect.width() / 2 + width / 2
+            r_in = rect.width() / 2 - width / 2
+            edge = 0
+            for count in self.ramps[:-1]:
+                edge += count
+                a = math.radians(90 - 360 * edge / self.total)
+                p.drawLine(int(cx + r_in * math.cos(a)), int(cy - r_in * math.sin(a)),
+                           int(cx + r_out * math.cos(a)), int(cy - r_out * math.sin(a)))
+
+        # Centre text
+        p.setPen(QColor(TEXT_BRIGHT))
+        font = QFont(self.font())
+        font.setPointSize(20)
+        font.setBold(True)
+        p.setFont(font)
+        centre = QRectF(rect.x(), rect.center().y() - 26, rect.width(), 32)
+        p.drawText(centre, Qt.AlignmentFlag.AlignCenter, f"{self.current:,}")
+
+        font.setPointSize(9)
+        font.setBold(False)
+        p.setFont(font)
+        p.setPen(QColor(TEXT_MUTED))
+        below = QRectF(rect.x(), rect.center().y() + 6, rect.width(), 18)
+        p.drawText(below, Qt.AlignmentFlag.AlignCenter,
+                   f"of {self.total:,} iterations" if self.total else "")
+        if self.total and self.current:
+            ramp = QRectF(rect.x(), rect.center().y() + 22, rect.width(), 18)
+            p.drawText(ramp, Qt.AlignmentFlag.AlignCenter,
+                       f"Ramp {self._ramp_number()}")
+        p.end()
 
 
 # =============================================================================
@@ -161,6 +259,9 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._setup_logging()
         self._start_monitor()
+
+        from gui.settings_dialog import apply_notifications
+        apply_notifications()
 
         # Set the initial button states rather than leaving them all enabled
         self._refresh_queue()
@@ -316,12 +417,12 @@ class MainWindow(QMainWindow):
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.setSpacing(7)
 
-        self.d_type    = QLabel("—")
-        self.d_state   = QLabel("—")
-        self.d_speed   = QLabel("—")
-        self.d_iters   = QLabel("—")
-        self.d_elapsed = QLabel("—")
-        self.d_output  = QLabel("—")
+        self.d_type    = QLabel("-")
+        self.d_state   = QLabel("-")
+        self.d_speed   = QLabel("-")
+        self.d_iters   = QLabel("-")
+        self.d_elapsed = QLabel("-")
+        self.d_output  = QLabel("-")
         self.d_output.setWordWrap(True)
         for widget in (self.d_type, self.d_state, self.d_speed,
                        self.d_iters, self.d_elapsed):
@@ -334,6 +435,10 @@ class MainWindow(QMainWindow):
         form.addRow("Elapsed:",    self.d_elapsed)
         form.addRow("Output:",     self.d_output)
         layout.addWidget(self.detail_box)
+
+        self.iter_ring = IterationRing()
+        layout.addWidget(self.iter_ring,
+                         alignment=Qt.AlignmentFlag.AlignHCenter)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -573,10 +678,11 @@ class MainWindow(QMainWindow):
             self.detail_box.setTitle("")
             for widget in (self.d_type, self.d_state, self.d_speed,
                            self.d_iters, self.d_elapsed):
-                widget.setText("—")
-            self.d_output.setText("—")
+                widget.setText("-")
+            self.d_output.setText("-")
             self.d_message.setText("")
             self.progress.setValue(0)
+            self.iter_ring.set_values(0, [])
             self.results_box.setVisible(False)
             self.btn_edit.setEnabled(False)
             self.btn_cancel.setEnabled(False)
@@ -594,12 +700,15 @@ class MainWindow(QMainWindow):
         self.d_iters.setText(
             f"{total:,}   ({s.ramp1_iters} / {s.ramp2_iters} / "
             f"{s.ramp3_iters})")
+        ramps = [s.ramp1_iters, s.ramp2_iters, s.ramp3_iters]
+        done = total if job.state is JobState.COMPLETED else job.iteration
+        self.iter_ring.set_values(done, ramps)
 
         elapsed = job.elapsed
         self.d_elapsed.setText(
             f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
-            if elapsed else "—")
-        self.d_output.setText(s.output_dir or "—")
+            if elapsed else "-")
+        self.d_output.setText(s.output_dir or "-")
 
         self.progress.setValue(job.progress)
         self.d_message.setText(job.error or job.message)
@@ -651,9 +760,25 @@ class MainWindow(QMainWindow):
                 f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s")
 
     def _append_log(self, level: str, message: str) -> None:
+        self._track_iteration(message)
         colour = LEVEL_COLOURS.get(level, "#abb2bf")
         self.log.appendHtml(
             f'<span style="color:{colour};">{message}</span>')
+
+    def _track_iteration(self, message: str) -> None:
+        """Pick the iteration number out of Fluent's residual lines."""
+        match = ITERATION_LINE.search(message)
+        if not match:
+            return
+        job = self.queue.current
+        if job is None:
+            return
+        job.iteration = int(match.group(1))
+        selected = self._selected_job()
+        if selected is not None and selected.job_id == job.job_id:
+            s = job.settings
+            self.iter_ring.set_values(
+                job.iteration, [s.ramp1_iters, s.ramp2_iters, s.ramp3_iters])
 
     # ── Close ────────────────────────────────────────────────────────────
 
@@ -663,9 +788,9 @@ class MainWindow(QMainWindow):
             answer = QMessageBox.question(
                 self, "Simulation running",
                 f"“{job.name}” is still running.\n\n"
-                "Yes    — stop it and quit\n"
-                "No     — leave it running and quit anyway\n"
-                "Cancel — stay open",
+                "Yes    - stop it and quit\n"
+                "No     - leave it running and quit anyway\n"
+                "Cancel - stay open",
                 QMessageBox.StandardButton.Yes
                 | QMessageBox.StandardButton.No
                 | QMessageBox.StandardButton.Cancel,
