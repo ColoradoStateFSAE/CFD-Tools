@@ -849,7 +849,18 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
         # ── Ramp 1: first order ───────────────────────────────────────────
         step(20, f"Ramp 1: first order, {s.ramp1_iters} iterations")
         methods = solution.methods
-        methods.p_v_coupling.flow_scheme = "SIMPLE"
+        # Coupled, Fluent's default and what the hand-run cases used. SIMPLE
+        # and SIMPLEC diverged in ramp 2 on a 24M-cell poly-hexcore mesh.
+        # Set once here and left alone for all three ramps.
+        try:
+            methods.p_v_coupling.flow_scheme = "Coupled"
+        except Exception as exc:
+            log.warning(f"  could not select the Coupled solver: {exc}")
+        try:
+            log.info(f"  pressure-velocity coupling: "
+                     f"{methods.p_v_coupling.flow_scheme()}")
+        except Exception:
+            pass
         methods.discretization_scheme = {
             "pressure": "standard",
             "mom":      "first-order-upwind",
@@ -865,7 +876,6 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
 
         # ── Ramp 2: second order, PRESTO pressure ─────────────────────────
         step(40, f"Ramp 2: second order, {s.ramp2_iters} iterations")
-        methods.p_v_coupling.flow_scheme = "SIMPLE"
         methods.discretization_scheme = {
             "pressure": "presto!",
             "mom":      "second-order-upwind",
@@ -878,7 +888,6 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
 
         # ── Ramp 3: full send ─────────────────────────────────────────────
         step(65, f"Ramp 3: full send, {s.ramp3_iters} iterations")
-        methods.p_v_coupling.flow_scheme = "SIMPLEC"
         methods.discretization_scheme = {
             "pressure": "presto!",
             "mom":      "second-order-upwind",
@@ -1064,11 +1073,13 @@ def _boundary_conditions(session, s: Settings, log) -> None:
     # Far-field walls: zero shear, i.e. slip. Without this a boundary layer
     # grows on the tunnel walls and progressively blocks the domain.
     try:
-        far_field = bc.wall["walls"]     # do not shadow the `walls` name list
-        far_field.momentum.shear_condition = "Specified Shear"
-        far_field.momentum.shear_stress.x = 0.0
-        far_field.momentum.shear_stress.y = 0.0
-        far_field.momentum.shear_stress.z = 0.0
+        # shear_stress is a 3-list in 2026 R1, like the ground direction
+        _apply_wall_settings(bc.wall["walls"], "walls", [
+            ("specified shear", [("shear_condition", "Specified Shear")]),
+            ("zero shear stress", [
+                ("shear_stress", [0.0, 0.0, 0.0]),
+                ("specified_shear", [0.0, 0.0, 0.0])]),
+        ], log)
         log.info("  walls          specified zero shear, slip")
     except Exception as exc:
         log.warning(f"  walls: {exc}")
@@ -1097,6 +1108,42 @@ def _boundary_conditions(session, s: Settings, log) -> None:
             log.warning(f"  {label}: {exc}")
 
 
+def _projected_area(session, zones, log) -> float:
+    """
+    Frontal area projected onto the YZ plane, minimum feature size 0.0001 m
+    as in the hand procedure. Tried as a command with the argument names
+    2026 R1 is likely to use; on failure, the names it actually takes are
+    logged so the next run can be corrected.
+    """
+    pa = session.settings.results.report.projected_surface_area
+    attempts = (
+        {"surfaces": zones, "min_feature_size": 0.0001,
+         "proj_plane_norm_comp": [1.0, 0.0, 0.0]},
+        {"surface_id_val": zones, "min_feature_size": 0.0001,
+         "proj_plane_norm_comp": [1.0, 0.0, 0.0]},
+    )
+    errors = []
+    for kwargs in attempts:
+        try:
+            result = pa(**kwargs)
+            if isinstance(result, (list, tuple)) and result:
+                result = result[0]
+            if result is None:
+                raise ValueError("command ran but returned no value")
+            return float(result)
+        except Exception as exc:
+            errors.append(f"{list(kwargs)}: {exc}")
+    for line in errors:
+        log.warning(f"    {line}")
+    for attr in ("argument_names", "child_names", "command_names"):
+        try:
+            log.warning(f"    projected_surface_area.{attr}: "
+                        f"{getattr(pa, attr)}")
+        except Exception:
+            pass
+    raise RuntimeError("projected area could not be computed")
+
+
 def _reference_values(session, s: Settings, log) -> float:
     """
     Compute from the inlet, then set velocity, length and the projected
@@ -1116,11 +1163,7 @@ def _reference_values(session, s: Settings, log) -> float:
     try:
         walls = list(session.settings.setup.boundary_conditions.wall.keys())
         zones = [z for z in _car_labels(s.end) if z in walls]
-        pa = session.settings.results.report.projected_surface_area
-        pa.min_feature_size = 0.0001
-        pa.projection_direction = [1, 0, 0]
-        pa.surfaces = zones
-        area = float(pa.compute())
+        area = _projected_area(session, zones, log)
         rv.area = area
         log.info(f"  projected area {area:.6f} m^2 over {len(zones)} zones")
     except Exception as exc:
