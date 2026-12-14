@@ -920,6 +920,97 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
             pass
 
 
+def _apply_wall_settings(wall, label, steps, log) -> None:
+    """
+    Set wall-motion options on a Fluent wall zone, tolerant of renamed
+    attributes between Fluent releases.
+
+    `steps` is a list of (what, alternatives). Each alternative is an
+    (attribute path, value) pair relative to wall.momentum, tried in order
+    until one is accepted. Every step that no alternative satisfies is
+    collected, and ONE error reports them all together with the names the
+    zone actually offers, so a single run shows what needs correcting.
+    """
+    momentum = wall.momentum
+    failed = []
+    for what, alternatives in steps:
+        errors = []
+        for path, value in alternatives:
+            try:
+                obj = momentum
+                parts = path.split(".")
+                for part in parts[:-1]:
+                    obj = getattr(obj, part)
+                setattr(obj, parts[-1], value)
+                log.debug(f"    {label}: {what} via {path}")
+                break
+            except Exception as exc:
+                errors.append(f"{path}: {exc}")
+        else:
+            failed.append((what, errors))
+
+    if failed:
+        try:
+            offered = sorted(
+                n for n in dir(momentum) if not n.startswith("_"))
+        except Exception:
+            offered = []
+        for what, errors in failed:
+            log.error(f"  {label}: could not set {what}")
+            for line in errors[:2]:
+                log.error(f"      {line}")
+        if offered:
+            log.error(f"  {label}: wall.momentum offers: {', '.join(offered)}")
+        raise RuntimeError(
+            f"{label}: could not set "
+            + ", ".join(what for what, _ in failed))
+
+
+def _ground_steps(speed):
+    return [
+        ("wall motion", [("wall_motion", "Moving Wall")]),
+        ("relative to cell zone", [("relative", True)]),
+        ("translational motion", [
+            ("motion_bc", "Translational"),
+            ("motion_type", "Translational"),
+            ("translational", True)]),
+        ("ground speed", [
+            ("velocity.value", speed),
+            ("velocity_magnitude.value", speed),
+            ("speed.value", speed)]),
+        ("direction x", [("direction_component_x", 1.0), ("direction.x", 1.0), ("direction_x", 1.0)]),
+        ("direction y", [("direction_component_y", 0.0), ("direction.y", 0.0), ("direction_y", 0.0)]),
+        ("direction z", [("direction_component_z", 0.0), ("direction.z", 0.0), ("direction_z", 0.0)]),
+    ]
+
+
+def _wheel_steps(omega, origin, axis):
+    steps = [
+        ("wall motion", [("wall_motion", "Moving Wall")]),
+        ("absolute frame", [("relative", False)]),
+        ("rotational motion", [
+            ("motion_bc", "Rotational"),
+            ("motion_type", "Rotational"),
+            ("rotating", True)]),
+        ("rotation speed", [
+            ("rotation_speed.value", omega),
+            ("angular_velocity.value", omega),
+            ("speed.value", omega),
+            ("velocity.value", omega)]),
+    ]
+    for i, name in enumerate("xyz"):
+        steps.append((f"rotation origin {name}", [
+            (f"rotation_axis_origin_{name}", origin[i]),
+            (f"rotation_origin_{name}", origin[i]),
+            (f"rotation_axis_origin.{name}", origin[i])]))
+    for i, name in enumerate("xyz"):
+        steps.append((f"rotation axis {name}", [
+            (f"rotation_axis_direction_{name}", axis[i]),
+            (f"rotation_axis_{name}", axis[i]),
+            (f"rotation_axis_direction.{name}", axis[i])]))
+    return steps
+
+
 def _boundary_conditions(session, s: Settings, log) -> None:
     """Inlet, outlet, ground, far-field walls and rotating wheels."""
     bc = session.settings.setup.boundary_conditions
@@ -963,14 +1054,8 @@ def _boundary_conditions(session, s: Settings, log) -> None:
         raise RuntimeError(
             "The mesh has no wall zone named 'ground'. Without a moving "
             "ground the underbody flow is invalid.")
-    ground = bc.wall["ground"]
-    ground.momentum.wall_motion = "Moving Wall"
-    ground.momentum.relative = True
-    ground.momentum.translational = True
-    ground.momentum.velocity.value = s.speed_ms
-    ground.momentum.direction_component_x = 1.0
-    ground.momentum.direction_component_y = 0.0
-    ground.momentum.direction_component_z = 0.0
+    _apply_wall_settings(bc.wall["ground"], "ground",
+                         _ground_steps(s.speed_ms), log)
     log.info(f"  ground         moving wall, +X, {s.speed_ms:.3f} m/s")
 
     # Far-field walls: zero shear, i.e. slip. Without this a boundary layer
@@ -1001,16 +1086,9 @@ def _boundary_conditions(session, s: Settings, log) -> None:
     for label in present:
         try:
             wall = bc.wall[label]
-            wall.momentum.wall_motion = "Moving Wall"
-            wall.momentum.relative = False          # absolute
-            wall.momentum.rotating = True
-            wall.momentum.velocity.value = omega
-            wall.momentum.rotation_origin_x = origin[0]
-            wall.momentum.rotation_origin_y = origin[1]
-            wall.momentum.rotation_origin_z = origin[2]
-            wall.momentum.rotation_axis_x = s.wheel_axis[0]
-            wall.momentum.rotation_axis_y = s.wheel_axis[1]
-            wall.momentum.rotation_axis_z = s.wheel_axis[2]
+            _apply_wall_settings(
+                wall, label,
+                _wheel_steps(omega, origin, s.wheel_axis), log)
             log.info(f"  {label:14s} {omega:.2f} rad/s about {origin}")
         except Exception as exc:
             log.warning(f"  {label}: {exc}")
