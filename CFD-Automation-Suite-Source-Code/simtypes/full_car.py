@@ -924,54 +924,49 @@ def _apply_wall_settings(wall, label, steps, log) -> None:
                 log.error(f"      {line}")
         if offered:
             log.error(f"  {label}: wall.momentum offers: {', '.join(offered)}")
+        # The allowed values of the choice settings, so a wrong option name
+        # is fixable from one log.
+        for choice in ("wall_motion", "velocity_spec", "moving"):
+            try:
+                allowed = getattr(momentum, choice).allowed_values()
+                log.error(f"  {label}: {choice} allows {allowed}")
+            except Exception:
+                pass
         raise RuntimeError(
             f"{label}: could not set "
             + ", ".join(what for what, _ in failed))
 
 
 def _ground_steps(speed):
+    # Fluent 2026 R1 names (from the wall.momentum listing in a real run):
+    # wall_motion, relative, velocity_spec, speed, direction (a 3-list).
     return [
         ("wall motion", [("wall_motion", "Moving Wall")]),
         ("relative to cell zone", [("relative", True)]),
         ("translational motion", [
-            ("motion_bc", "Translational"),
-            ("motion_type", "Translational"),
-            ("translational", True)]),
-        ("ground speed", [
-            ("velocity.value", speed),
-            ("velocity_magnitude.value", speed),
-            ("speed.value", speed)]),
-        ("direction x", [("direction_component_x", 1.0), ("direction.x", 1.0), ("direction_x", 1.0)]),
-        ("direction y", [("direction_component_y", 0.0), ("direction.y", 0.0), ("direction_y", 0.0)]),
-        ("direction z", [("direction_component_z", 0.0), ("direction.z", 0.0), ("direction_z", 0.0)]),
+            ("velocity_spec", "Translational"),
+            ("moving", "Translational")]),
+        ("ground speed", [("speed.value", speed), ("speed", speed)]),
+        ("direction", [("direction", [1.0, 0.0, 0.0])]),
     ]
 
 
 def _wheel_steps(omega, origin, axis):
-    steps = [
+    # rotation_speed, rotation_axis_origin and rotation_axis_direction are
+    # the 2026 R1 names; origin and direction are 3-lists.
+    return [
         ("wall motion", [("wall_motion", "Moving Wall")]),
         ("absolute frame", [("relative", False)]),
         ("rotational motion", [
-            ("motion_bc", "Rotational"),
-            ("motion_type", "Rotational"),
-            ("rotating", True)]),
+            ("velocity_spec", "Rotational"),
+            ("moving", "Rotational")]),
         ("rotation speed", [
-            ("rotation_speed.value", omega),
-            ("angular_velocity.value", omega),
-            ("speed.value", omega),
-            ("velocity.value", omega)]),
+            ("rotation_speed.value", omega), ("rotation_speed", omega)]),
+        ("rotation origin", [
+            ("rotation_axis_origin", [float(v) for v in origin])]),
+        ("rotation axis", [
+            ("rotation_axis_direction", [float(v) for v in axis])]),
     ]
-    for i, name in enumerate("xyz"):
-        steps.append((f"rotation origin {name}", [
-            (f"rotation_axis_origin_{name}", origin[i]),
-            (f"rotation_origin_{name}", origin[i]),
-            (f"rotation_axis_origin.{name}", origin[i])]))
-    for i, name in enumerate("xyz"):
-        steps.append((f"rotation axis {name}", [
-            (f"rotation_axis_direction_{name}", axis[i]),
-            (f"rotation_axis_{name}", axis[i]),
-            (f"rotation_axis_direction.{name}", axis[i])]))
-    return steps
 
 
 def _boundary_conditions(session, s: Settings, log) -> None:
