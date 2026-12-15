@@ -812,24 +812,20 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
         # ── Ramp 1: first order ───────────────────────────────────────────
         step(20, f"Ramp 1: first order, {s.ramp1_iters} iterations")
         methods = solution.methods
-        # Coupled, Fluent's default and what the hand-run cases used. SIMPLE
-        # and SIMPLEC diverged in ramp 2 on a 24M-cell poly-hexcore mesh.
-        # Set once here and left alone for all three ramps.
-        try:
-            methods.p_v_coupling.flow_scheme = "Coupled"
-        except Exception as exc:
-            log.warning(f"  could not select the Coupled solver: {exc}")
-        try:
-            log.info(f"  pressure-velocity coupling: "
-                     f"{methods.p_v_coupling.flow_scheme()}")
-        except Exception:
-            pass
+        _coupled_solver(methods, log)
         methods.discretization_scheme = {
             "pressure": "standard",
             "mom":      "first-order-upwind",
             "k":        "first-order-upwind",
             "omega":    "first-order-upwind",
         }
+        # Saved before initialising so the setup can be opened in the Fluent
+        # GUI and compared against a hand-set case.
+        try:
+            session.settings.file.write_case(file_name=f"{prefix}_setup")
+            log.info(f"  setup saved to {s.name}_setup.cas.h5")
+        except Exception as exc:
+            log.warning(f"  could not save the setup case: {exc}")
         solution.initialization.hybrid_initialize()
         notify.event("solve_started", f"{s.name}: solving started, "
                      f"{s.ramp1_iters + s.ramp2_iters + s.ramp3_iters} iterations")
@@ -1082,37 +1078,97 @@ def _boundary_conditions(session, s: Settings, log) -> None:
 def _projected_area(session, zones, log) -> float:
     """
     Frontal area projected onto the YZ plane, minimum feature size 0.0001 m
-    as in the hand procedure. Tried as a command with the argument names
-    2026 R1 is likely to use; on failure, the names it actually takes are
-    logged so the next run can be corrected.
+    as in the hand procedure.
+
+    In 2026 R1 this is a command that prints the area to the transcript but
+    returns nothing to Python, so the value is read from the transcript line
+    "Area of surfaces (...) projected onto plane (1, 0, 0): 0.52044126".
     """
-    pa = session.settings.results.report.projected_surface_area
-    attempts = (
-        {"surfaces": zones, "min_feature_size": 0.0001,
-         "proj_plane_norm_comp": [1.0, 0.0, 0.0]},
-        {"surface_id_val": zones, "min_feature_size": 0.0001,
-         "proj_plane_norm_comp": [1.0, 0.0, 0.0]},
-    )
-    errors = []
-    for kwargs in attempts:
-        try:
-            result = pa(**kwargs)
-            if isinstance(result, (list, tuple)) and result:
-                result = result[0]
-            if result is None:
-                raise ValueError("command ran but returned no value")
+    import logging as _logging
+    import re as _re
+
+    pattern = _re.compile(r"projected onto plane[^:]*:\s*([0-9.eE+-]+)")
+    found = []
+
+    class _Catch(_logging.Handler):
+        def emit(self, record):
+            match = pattern.search(record.getMessage())
+            if match:
+                found.append(float(match.group(1)))
+
+    catcher = _Catch()
+    target = log if isinstance(log, _logging.Logger) else _logging.getLogger()
+    target.addHandler(catcher)
+    root = _logging.getLogger()
+    if target is not root:
+        root.addHandler(catcher)
+    try:
+        pa = session.settings.results.report.projected_surface_area
+        result = pa(surfaces=zones, min_feature_size=0.0001,
+                    proj_plane_norm_comp=[1.0, 0.0, 0.0])
+        if isinstance(result, (int, float)) and result > 0:
             return float(result)
-        except Exception as exc:
-            errors.append(f"{list(kwargs)}: {exc}")
-    for line in errors:
-        log.warning(f"    {line}")
-    for attr in ("argument_names", "child_names", "command_names"):
+        # The transcript arrives on another thread; give it a moment.
+        for _ in range(50):
+            if found:
+                break
+            time.sleep(0.1)
+    finally:
+        target.removeHandler(catcher)
+        root.removeHandler(catcher)
+
+    if not found:
+        raise RuntimeError("the area was not found in the Fluent transcript")
+    return found[-1]
+
+
+def _coupled_solver(methods, log) -> None:
+    """
+    Coupled pressure-velocity with the pseudo time method on, matching what
+    the Fluent GUI gives a freshly read mesh. Coupled without pseudo time
+    runs at a Courant number of about 200 and wrecked k and omega in the
+    first iteration on a 24M-cell mesh.
+    """
+    try:
+        methods.p_v_coupling.flow_scheme = "Coupled"
+    except Exception as exc:
+        log.warning(f"  could not select the Coupled solver: {exc}")
+
+    pseudo_set = False
+    errors = []
+    for path, value in (
+        ("pseudo_time_method.formulation.coupled_solver", "global-time-step"),
+        ("pseudo_time_method.formulation", "global-time-step"),
+        ("p_v_coupling.coupled_form", True),
+    ):
         try:
-            log.warning(f"    projected_surface_area.{attr}: "
-                        f"{getattr(pa, attr)}")
+            obj = methods
+            parts = path.split(".")
+            for part in parts[:-1]:
+                obj = getattr(obj, part)
+            setattr(obj, parts[-1], value)
+            log.info(f"  methods.{path} = {value}")
+            pseudo_set = True
+            break
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+    if not pseudo_set:
+        log.warning("  could not switch the pseudo time method on:")
+        for line in errors:
+            log.warning(f"      {line}")
+
+    # Record exactly what Fluent ended up with, so a bad run can be compared
+    # against a hand-set case without opening it.
+    for name in ("p_v_coupling", "pseudo_time_method"):
+        try:
+            log.info(f"  methods.{name}: {getattr(methods, name)()}")
+        except Exception as exc:
+            log.debug(f"  methods.{name}: {exc}")
+    if not pseudo_set:
+        try:
+            log.warning(f"  methods offers: {methods.child_names}")
         except Exception:
             pass
-    raise RuntimeError("projected area could not be computed")
 
 
 def _reference_values(session, s: Settings, log) -> float:
