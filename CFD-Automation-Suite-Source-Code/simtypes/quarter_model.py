@@ -816,9 +816,21 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
 
         _set_viscous("model", "k-omega")
         _set_viscous("k_omega_model", "geko")
+        # The ASSQ "improper list" error when assigning True means
+        # production_limiter is a group of settings in 2026 R1, not a switch.
+        # Try the likely switch inside it, then log what the group holds.
         _set_viscous(
-            ["options.production_limiter", "production_limiter"],
+            ["options.production_limiter.enable_prod_limiter",
+             "options.production_limiter.enabled",
+             "options.production_limiter.production_limiter",
+             "options.production_limiter"],
             True, required=False)
+        try:
+            limiter = viscous.options.production_limiter
+            log.info(f"  production_limiter state: {limiter()}")
+            log.info(f"  production_limiter holds: {limiter.child_names}")
+        except Exception as exc:
+            log.debug(f"  production_limiter state: {exc}")
         _set_viscous(
             ["options.curvature_correction", "curvature_correction"],
             False, required=False)   # on at ramp 3
