@@ -897,7 +897,7 @@ def solve(s: Settings, mesh_file: str, log, progress=None,
         # ── Ramp 3: full send ─────────────────────────────────────────────
         step(65, f"Ramp 3: full send, {s.ramp3_iters} iterations")
         methods.discretization_scheme = {
-            "pressure": "presto!",
+            "pressure": "second-order",   # Fluent's "Second Order"; pressure has no upwind form
             "mom":      "second-order-upwind",
             "k":        "second-order-upwind",
             "omega":    "second-order-upwind",
